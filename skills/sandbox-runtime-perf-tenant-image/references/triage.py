@@ -25,7 +25,7 @@ back to the top-level status.
 `signature()` is heuristic: `bash -c`, heredoc and complex pipes may merge or
 split commands; use `--group-by tool` if the grouping looks wrong.
 """
-import collections, csv, json, os, re, shlex, sys
+import collections, csv, json, math, os, re, shlex, sys
 
 TIME_FIELDS = ("elapsed", "elapsed_s", "elapsed_ms",
                "duration", "duration_ms", "tool_ms")
@@ -90,6 +90,17 @@ if group_by not in ("command", "tool", "both"):
 if not os.path.isfile(timings_path):
     raise SystemExit(f"timings file not found: {timings_path}")
 
+
+def nonnegative_float(value, field):
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as e:
+        raise SystemExit(f"{field} must be a finite non-negative number, got {value!r}") from e
+    if not math.isfinite(number) or number < 0:
+        raise SystemExit(f"{field} must be a finite non-negative number, got {value!r}")
+    return number
+
+
 case_status_map = {}
 if summary_path:
     try:
@@ -99,6 +110,8 @@ if summary_path:
         raise SystemExit(f"--summary: {e}")
     except json.JSONDecodeError as e:
         raise SystemExit(f"--summary: invalid JSON: {e}")
+    if not isinstance(summary, dict):
+        raise SystemExit("--summary: top-level JSON must be an object")
     case_status = summary.get("status", case_status)
     cases = summary.get("cases") or {}
     if isinstance(cases, dict):
@@ -116,11 +129,10 @@ for c, v in case_status_map.items():
 
 e2e = None
 e2e_map = {}
-if args and not args[0].startswith("-"):
-    try:
-        e2e = float(args[0])
-    except ValueError:
-        raise SystemExit(f"E2E_S must be a number, got {args[0]!r}")
+negative_number = bool(args and re.fullmatch(
+    r"-\d+(?:\.\d*)?(?:[eE][+-]?\d+)?", args[0]))
+if args and (not args[0].startswith("-") or negative_number):
+    e2e = nonnegative_float(args[0], "E2E_S")
     del args[0]
 while "--e2e" in args:
     i = args.index("--e2e")
@@ -131,10 +143,7 @@ while "--e2e" in args:
     if "=" not in item:
         raise SystemExit(f"--e2e must be CASE=SECONDS, got {item!r}")
     c, s = item.rsplit("=", 1)          # case 名可以含 =
-    try:
-        e2e_map[c] = float(s)
-    except ValueError:
-        raise SystemExit(f"--e2e seconds must be a number, got {s!r}")
+    e2e_map[c] = nonnegative_float(s, "--e2e seconds")
 skip_bad = "--skip-bad-rows" in args
 if skip_bad:
     args.remove("--skip-bad-rows")
