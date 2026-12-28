@@ -200,6 +200,12 @@ else
     sleep 0.05
   done
   grep -E 'jemalloc|tcmalloc' /proc/"$PID"/maps || true
+  rc=0
+  wait "$PID" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "app exited with status $rc" >&2
+    exit "$rc"
+  fi
 fi
 ```
 
@@ -415,32 +421,48 @@ def _run(cmd, timeout=600):
         raise
 
 def _chunks(seq, n):
+    # Preserve the requested page numbers. Do not turn sparse pages into a
+    # continuous -f/-l range that renders pages the caller did not request.
+    seq = list(dict.fromkeys(seq))
     k, m = divmod(len(seq), n)
     out, start = [], 0
     for i in range(n):
         end = start + k + (1 if i < m else 0)
         if start < end:
-            out.append((seq[start], seq[end - 1]))
+            out.append(seq[start:end])
         start = end
     return out
+
+def _contiguous_ranges(pages):
+    pages = sorted(set(pages))
+    if not pages:
+        return
+    first = last = pages[0]
+    for page in pages[1:]:
+        if page == last + 1:
+            last = page
+            continue
+        yield first, last
+        first = last = page
+    yield first, last
 
 def pdf_to_png_parallel(pdf, outdir, pages, workers=None, dpi=150):
     workers = workers or max(1, min(len(os.sched_getaffinity(0)), 8))
     os.makedirs(outdir, exist_ok=True)
-    def one(rng):
-        first, last = rng
-        _run(
-            ["pdftoppm", "-r", str(dpi), "-png", "-f", str(first), "-l", str(last),
-             pdf, os.path.join(outdir, f"page-{first:04d}")],
-            timeout=600,
-        )
+    def one(page_chunk):
+        for first, last in _contiguous_ranges(page_chunk):
+            _run(
+                ["pdftoppm", "-r", str(dpi), "-png", "-f", str(first), "-l", str(last),
+                 pdf, os.path.join(outdir, f"page-{first:04d}")],
+                timeout=600,
+            )
     with ThreadPoolExecutor(max_workers=workers) as ex:
         list(ex.map(one, _chunks(pages, workers)))
 ```
 
 - 只转需要的页/格式；复用引擎进程；并行度按 CPU/IO 配额（`workers=` 或 A/B 调）。
 - 保留原参数/输出像素/字体；重复整本转换和每页重启引擎是常见浪费。
-- 并行输出文件名会变（`page-<first>`），对拍用像素/文本，不要只比文件名。
+- 并行输出文件名按请求页的起始页命名（`page-<first>`），对拍用像素/文本，不要只比文件名。
 - 用 `Popen(start_new_session=True)` + `killpg` 清理进程组；`subprocess.run(timeout=)`
   只杀直接子进程，超时可能残留孙进程。
 
