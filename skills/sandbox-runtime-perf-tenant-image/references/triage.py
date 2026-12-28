@@ -110,6 +110,17 @@ if group_by not in ("command", "tool", "both"):
 if not os.path.isfile(timings_path):
     raise SystemExit(f"timings file not found: {timings_path}")
 
+
+def nonnegative_float(value, field):
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as e:
+        raise SystemExit(f"{field} must be a finite non-negative number, got {value!r}") from e
+    if not math.isfinite(number) or number < 0:
+        raise SystemExit(f"{field} must be a finite non-negative number, got {value!r}")
+    return number
+
+
 case_status_map = {}
 if summary_path:
     try:
@@ -119,6 +130,8 @@ if summary_path:
         raise SystemExit(f"--summary: {e}")
     except json.JSONDecodeError as e:
         raise SystemExit(f"--summary: invalid JSON: {e}")
+    if not isinstance(summary, dict):
+        raise SystemExit("--summary: top-level JSON must be an object")
     case_status = summary.get("status", case_status)
     cases = summary.get("cases") or {}
     if isinstance(cases, dict):
@@ -136,11 +149,10 @@ for c, v in case_status_map.items():
 
 e2e = None
 e2e_map = {}
-if args and not args[0].startswith("-"):
-    try:
-        e2e = float(args[0])
-    except ValueError:
-        raise SystemExit(f"E2E_S must be a number, got {args[0]!r}")
+negative_number = bool(args and re.fullmatch(
+    r"-\d+(?:\.\d*)?(?:[eE][+-]?\d+)?", args[0]))
+if args and (not args[0].startswith("-") or negative_number):
+    e2e = nonnegative_float(args[0], "E2E_S")
     del args[0]
 while "--e2e" in args:
     i = args.index("--e2e")
@@ -151,10 +163,7 @@ while "--e2e" in args:
     if "=" not in item:
         raise SystemExit(f"--e2e must be CASE=SECONDS, got {item!r}")
     c, s = item.rsplit("=", 1)          # case 名可以含 =
-    try:
-        e2e_map[c] = float(s)
-    except ValueError:
-        raise SystemExit(f"--e2e seconds must be a number, got {s!r}")
+    e2e_map[c] = nonnegative_float(s, "--e2e seconds")
 skip_bad = "--skip-bad-rows" in args
 if skip_bad:
     args.remove("--skip-bad-rows")
@@ -385,12 +394,14 @@ def print_summary(title, means, total, mk, e2e_val, top):
 
 per_case_top = min(5, top_n)
 empty_cases = 0
+case_summaries = {}
 for case in case_names:
     group_list = [rs for (c, _rep, _pass), rs in groups.items() if c == case]
     case_e2e = e2e_map.get(case)
     if case_e2e is None and len(case_names) == 1:
         case_e2e = e2e
     means, total, mk, e2e_val, valid = summarize(group_list, case_e2e)
+    case_summaries[case] = (means, total, mk, e2e_val, valid)
     if not valid:
         print(f"WARN: case {case} has no valid rows", file=sys.stderr)
         empty_cases += 1
@@ -398,8 +409,22 @@ for case in case_names:
     print_summary(f"== case {case}", means, total, mk, e2e_val, per_case_top)
 
 if show_global and len(case_names) > 1:
-    means, total, mk, e2e_val, valid = summarize(list(groups.values()), None,
-                                                 check_partial=False)
+    # Keep every case equally weighted. Averaging all raw groups here would
+    # give cases with more reps/passes a larger influence on the global view.
+    valid_cases = [summary for summary in case_summaries.values()
+                   if summary[4]]
+    names = {name for means_, *_ in valid_cases for name in means_}
+    means = {}
+    for name in names:
+        values = [means_[name] for means_, *_ in valid_cases if name in means_]
+        means[name] = sum(values) / len(values)
+    total = (sum(summary[1] for summary in valid_cases) / len(valid_cases)
+             if valid_cases else 0.0)
+    makespans = [summary[2] for summary in valid_cases
+                 if summary[2] is not None]
+    mk = sum(makespans) / len(makespans) if makespans else None
+    e2e_val = None
+    valid = bool(valid_cases)
     if valid:
         print_summary("== global (unweighted across cases)",
                       means, total, mk, e2e_val, top_n)

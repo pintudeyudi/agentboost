@@ -137,6 +137,28 @@ if python3 triage.py --timings "$tmp/reversed.csv" --case-status passed     >/de
 fi
 if ! grep -q 'end before start' "$tmp/reversed.err"; then
   echo "FAIL: reversed start/end error" >&2
+# 8) CLI 的 E2E 和 summary 输入必须是有限非负数/对象
+cat > "$tmp/cli.csv" <<'EOF'
+case,rep,pass,command,status,elapsed
+A,0,0,"x",ok,1
+EOF
+for value in nan inf -1; do
+  if python3 triage.py "$value" --timings "$tmp/cli.csv"       --case-status passed >/dev/null 2>"$tmp/e2e-$value.err"; then
+    echo "FAIL: invalid positional E2E $value should exit nonzero" >&2
+    fail=1
+  fi
+done
+if python3 triage.py --timings "$tmp/cli.csv" --e2e A=nan     >/dev/null 2>"$tmp/e2e-map.err"; then
+  echo "FAIL: invalid --e2e value should exit nonzero" >&2
+  fail=1
+fi
+printf '[]\n' > "$tmp/summary-array.json"
+if python3 triage.py --timings "$tmp/cli.csv" --summary "$tmp/summary-array.json"     >/dev/null 2>"$tmp/summary-array.err"; then
+  echo "FAIL: non-object summary should exit nonzero" >&2
+  fail=1
+fi
+if ! grep -q 'top-level JSON must be an object' "$tmp/summary-array.err"; then
+  echo "FAIL: summary shape error" >&2
   fail=1
 fi
 

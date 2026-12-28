@@ -6,7 +6,7 @@
 > 先标 `image_kind=original|replay`：
 > - **original**：只优化镜像里已有的运行时/基础库/基础工具/Agent 自身代码/配置/布局；
 >   不要预编译或写入回放业务代码。
-> - **replay**：可以优化业务代码/脚本（§7），但标 `image_kind=replay`，不要写进
+> - **replay**：可以优化业务代码/脚本（§6），但标 `image_kind=replay`，不要写进
 >   生产原始镜像，也不要与 original A/B 混算。
 > 代码块是片段，`path`/`params` 等需由调用方定义。
 
@@ -62,11 +62,16 @@ make altinstall
 ### 1.2 自定义 PGO（训练数据来自 Agent 代表性负载）
 
 ```sh
+#!/usr/bin/env bash
+set -euo pipefail
+
 SRC=/opt/src/cpython
 CPU_FLAGS="${CPU_FLAGS:--O3 -mcpu=native -mtune=native}"
 
 cd "$SRC"
-make distclean || true
+if [ -f Makefile ]; then
+  make distclean
+fi
 CFLAGS="$CPU_FLAGS -fprofile-generate=/tmp/pgo" \
   ./configure --prefix=/opt/python-pgo --with-lto
 rm -rf /tmp/pgo                 # 丢弃 configure 探测程序生成的 profile
@@ -200,6 +205,12 @@ else
     sleep 0.05
   done
   grep -E 'jemalloc|tcmalloc' /proc/"$PID"/maps || true
+  rc=0
+  wait "$PID" || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "app exited with status $rc" >&2
+    exit "$rc"
+  fi
 fi
 ```
 
@@ -415,32 +426,48 @@ def _run(cmd, timeout=600):
         raise
 
 def _chunks(seq, n):
+    # Preserve the requested page numbers. Do not turn sparse pages into a
+    # continuous -f/-l range that renders pages the caller did not request.
+    seq = list(dict.fromkeys(seq))
     k, m = divmod(len(seq), n)
     out, start = [], 0
     for i in range(n):
         end = start + k + (1 if i < m else 0)
         if start < end:
-            out.append((seq[start], seq[end - 1]))
+            out.append(seq[start:end])
         start = end
     return out
+
+def _contiguous_ranges(pages):
+    pages = sorted(set(pages))
+    if not pages:
+        return
+    first = last = pages[0]
+    for page in pages[1:]:
+        if page == last + 1:
+            last = page
+            continue
+        yield first, last
+        first = last = page
+    yield first, last
 
 def pdf_to_png_parallel(pdf, outdir, pages, workers=None, dpi=150):
     workers = workers or max(1, min(len(os.sched_getaffinity(0)), 8))
     os.makedirs(outdir, exist_ok=True)
-    def one(rng):
-        first, last = rng
-        _run(
-            ["pdftoppm", "-r", str(dpi), "-png", "-f", str(first), "-l", str(last),
-             pdf, os.path.join(outdir, f"page-{first:04d}")],
-            timeout=600,
-        )
+    def one(page_chunk):
+        for first, last in _contiguous_ranges(page_chunk):
+            _run(
+                ["pdftoppm", "-r", str(dpi), "-png", "-f", str(first), "-l", str(last),
+                 pdf, os.path.join(outdir, f"page-{first:04d}")],
+                timeout=600,
+            )
     with ThreadPoolExecutor(max_workers=workers) as ex:
         list(ex.map(one, _chunks(pages, workers)))
 ```
 
 - 只转需要的页/格式；复用引擎进程；并行度按 CPU/IO 配额（`workers=` 或 A/B 调）。
 - 保留原参数/输出像素/字体；重复整本转换和每页重启引擎是常见浪费。
-- 并行输出文件名会变（`page-<first>`），对拍用像素/文本，不要只比文件名。
+- 并行输出文件名按请求页的起始页命名（`page-<first>`），对拍用像素/文本，不要只比文件名。
 - 用 `Popen(start_new_session=True)` + `killpg` 清理进程组；`subprocess.run(timeout=)`
   只杀直接子进程，超时可能残留孙进程。
 
@@ -559,14 +586,20 @@ def byte_diff_ratio(a, b):
 > 范围，按实际 runtime 替换。`image_kind=original` 不要带入回放业务代码/缓存。
 
 ```sh
-# 1) 构建（构建上下文 = 本 skill 目录；AGENTS.md 在 context 根）
-docker build -t agent-base:opt -f Dockerfile.opt .
+#!/usr/bin/env bash
+set -euo pipefail
+
+# 1) 构建（构建上下文 = 仓库根；AGENTS.md 在 context 根）
+REPO_ROOT=/path/to/agentboost
+SKILL_DIR="$REPO_ROOT/skills/sandbox-runtime-perf-tenant-image"
+docker build -t agent-base:opt -f "$SKILL_DIR/Dockerfile.opt" "$REPO_ROOT"
 
 # 2) 导出 rootfs
 mkdir -p rootfs
 docker create --name agent-opt agent-base:opt
+cleanup() { docker rm -f agent-opt >/dev/null 2>&1 || true; }
+trap cleanup EXIT
 docker export agent-opt | tar -x -C rootfs/
-docker rm agent-opt
 
 # 3) 清理 docker export 带入的运行时文件（按平台决定是否保留/重建）
 rm -f rootfs/etc/hosts rootfs/etc/resolv.conf rootfs/etc/hostname
@@ -577,6 +610,8 @@ mkfs.erofs -zlz4hc rootfs.erofs rootfs/
 
 # 5) 平台导入/模板（按宿主 runtime；本 Skill 不覆盖 create/restore/boot）
 # export 只含 rootfs；entrypoint/cmd/env/workdir 要按原镜像 OCI config 设置
+# docker export 不包含挂载卷内容；依赖 VOLUME 的镜像要单独归档并恢复卷数据，
+# 或改用能保留卷内容的 OCI 导出方式，然后做 rootfs/卷的完整性校验。
 # 例：把 rootfs.erofs 交给 kuasar/Cube 的镜像导入/模板命令
 ```
 
@@ -584,7 +619,7 @@ mkfs.erofs -zlz4hc rootfs.erofs rootfs/
 # Dockerfile.opt（示例；FROM 替换为原始 Agent 镜像）
 FROM <agent-original-image>
 # 只加基础能力/Agent 自身代码；不要 COPY 回放业务脚本/缓存/mock/benchmark 数据
-# 构建上下文 = 本 skill 目录（AGENTS.md 在 context 根）；否则改 COPY 来源
+# 构建上下文 = 仓库根（AGENTS.md 在 context 根）；否则改 COPY 来源
 COPY AGENTS.md /workspace/AGENTS.md
 # 例：基础库/工具（按实际包管理器替换）
 # RUN dnf install -y jq zstd && dnf clean all
