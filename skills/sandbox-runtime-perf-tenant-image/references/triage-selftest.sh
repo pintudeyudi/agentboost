@@ -137,7 +137,10 @@ if python3 triage.py --timings "$tmp/reversed.csv" --case-status passed     >/de
 fi
 if ! grep -q 'end before start' "$tmp/reversed.err"; then
   echo "FAIL: reversed start/end error" >&2
-# 8) CLI 的 E2E 和 summary 输入必须是有限非负数/对象
+  fail=1
+fi
+
+# 11) CLI 的 E2E 和 summary 输入必须是有限非负数/对象
 cat > "$tmp/cli.csv" <<'EOF'
 case,rep,pass,command,status,elapsed
 A,0,0,"x",ok,1
