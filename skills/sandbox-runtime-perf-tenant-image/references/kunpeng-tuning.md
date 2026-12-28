@@ -40,7 +40,7 @@ gcc -mcpu=native -dM -E - </dev/null | grep -E '__ARM_FEATURE_' | head -40
 | 920 v110（part 0xd01 一类） | `-O3 -mcpu=tsv110 -mtune=tsv110`（编译器支持时） | v110 调度/特性；交叉编译必须显式型号 |
 | 920 7270Z（part 0xd02） | 目标机 `-mcpu=native`/厂商推荐型号 | 有 SVE/SMT2，**不要**套 tsv110 的“无 SVE”假设 |
 | 950/uarch_b（part 0xd03） | 目标机 `-mcpu=native`/厂商推荐型号 | 不要拿 920 的 `-mcpu` 给 950 用 |
-| LSE 原子 | `+lse`（或 `-mcpu=tsv110` 已包含） | 用 `__atomic`/`std::atomic`；不要手写 `ldxr/stxr` 自旋 |
+| LSE 原子 | `-march=armv8.1-a+lse`（或 `-mcpu=tsv110` 已包含，按编译器支持情况） | 用 `__atomic`/`std::atomic`；不要手写 `ldxr/stxr` 自旋 |
 | LL/SC fallback | `-moutline-atomics` | 仅兼容旧核/跨型号；它不是 LSE，需运行时分发 |
 | LTO/PGO | `-flto -fuse-linker-plugin`；`-fprofile-generate/use` | PGO 训练数据必须匹配 workload；profile 不匹配可能退化 |
 | 代码布局 | `-fno-semantic-interposition -fomit-frame-pointer`；`-fvisibility=hidden` 仅自有共享库 | 减少 PLT/符号开销；全局 hidden 会改变未标注符号可见性，需扩展 import/ABI 验证 |

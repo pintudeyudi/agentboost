@@ -6,7 +6,7 @@
 > 先标 `image_kind=original|replay`：
 > - **original**：只优化镜像里已有的运行时/基础库/基础工具/Agent 自身代码/配置/布局；
 >   不要预编译或写入回放业务代码。
-> - **replay**：可以优化业务代码/脚本（§7），但标 `image_kind=replay`，不要写进
+> - **replay**：可以优化业务代码/脚本（§6），但标 `image_kind=replay`，不要写进
 >   生产原始镜像，也不要与 original A/B 混算。
 > 代码块是片段，`path`/`params` 等需由调用方定义。
 
@@ -564,14 +564,20 @@ def byte_diff_ratio(a, b):
 > 范围，按实际 runtime 替换。`image_kind=original` 不要带入回放业务代码/缓存。
 
 ```sh
-# 1) 构建（构建上下文 = 本 skill 目录；AGENTS.md 在 context 根）
-docker build -t agent-base:opt -f Dockerfile.opt .
+#!/usr/bin/env bash
+set -euo pipefail
+
+# 1) 构建（构建上下文 = 仓库根；AGENTS.md 在 context 根）
+REPO_ROOT=/path/to/agentboost
+SKILL_DIR="$REPO_ROOT/skills/sandbox-runtime-perf-tenant-image"
+docker build -t agent-base:opt -f "$SKILL_DIR/Dockerfile.opt" "$REPO_ROOT"
 
 # 2) 导出 rootfs
 mkdir -p rootfs
 docker create --name agent-opt agent-base:opt
+cleanup() { docker rm -f agent-opt >/dev/null 2>&1 || true; }
+trap cleanup EXIT
 docker export agent-opt | tar -x -C rootfs/
-docker rm agent-opt
 
 # 3) 清理 docker export 带入的运行时文件（按平台决定是否保留/重建）
 rm -f rootfs/etc/hosts rootfs/etc/resolv.conf rootfs/etc/hostname
@@ -582,6 +588,8 @@ mkfs.erofs -zlz4hc rootfs.erofs rootfs/
 
 # 5) 平台导入/模板（按宿主 runtime；本 Skill 不覆盖 create/restore/boot）
 # export 只含 rootfs；entrypoint/cmd/env/workdir 要按原镜像 OCI config 设置
+# docker export 不包含挂载卷内容；依赖 VOLUME 的镜像要单独归档并恢复卷数据，
+# 或改用能保留卷内容的 OCI 导出方式，然后做 rootfs/卷的完整性校验。
 # 例：把 rootfs.erofs 交给 kuasar/Cube 的镜像导入/模板命令
 ```
 
@@ -589,7 +597,7 @@ mkfs.erofs -zlz4hc rootfs.erofs rootfs/
 # Dockerfile.opt（示例；FROM 替换为原始 Agent 镜像）
 FROM <agent-original-image>
 # 只加基础能力/Agent 自身代码；不要 COPY 回放业务脚本/缓存/mock/benchmark 数据
-# 构建上下文 = 本 skill 目录（AGENTS.md 在 context 根）；否则改 COPY 来源
+# 构建上下文 = 仓库根（AGENTS.md 在 context 根）；否则改 COPY 来源
 COPY AGENTS.md /workspace/AGENTS.md
 # 例：基础库/工具（按实际包管理器替换）
 # RUN dnf install -y jq zstd && dnf clean all
