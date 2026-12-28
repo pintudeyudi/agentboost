@@ -62,11 +62,16 @@ make altinstall
 ### 1.2 自定义 PGO（训练数据来自 Agent 代表性负载）
 
 ```sh
+#!/usr/bin/env bash
+set -euo pipefail
+
 SRC=/opt/src/cpython
 CPU_FLAGS="${CPU_FLAGS:--O3 -mcpu=native -mtune=native}"
 
 cd "$SRC"
-make distclean || true
+if [ -f Makefile ]; then
+  make distclean
+fi
 CFLAGS="$CPU_FLAGS -fprofile-generate=/tmp/pgo" \
   ./configure --prefix=/opt/python-pgo --with-lto
 rm -rf /tmp/pgo                 # 丢弃 configure 探测程序生成的 profile
