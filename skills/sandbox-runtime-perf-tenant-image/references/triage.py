@@ -351,12 +351,14 @@ def print_summary(title, means, total, mk, e2e_val, top):
 
 per_case_top = min(5, top_n)
 empty_cases = 0
+case_summaries = {}
 for case in case_names:
     group_list = [rs for (c, _rep, _pass), rs in groups.items() if c == case]
     case_e2e = e2e_map.get(case)
     if case_e2e is None and len(case_names) == 1:
         case_e2e = e2e
     means, total, mk, e2e_val, valid = summarize(group_list, case_e2e)
+    case_summaries[case] = (means, total, mk, e2e_val, valid)
     if not valid:
         print(f"WARN: case {case} has no valid rows", file=sys.stderr)
         empty_cases += 1
@@ -364,8 +366,22 @@ for case in case_names:
     print_summary(f"== case {case}", means, total, mk, e2e_val, per_case_top)
 
 if show_global and len(case_names) > 1:
-    means, total, mk, e2e_val, valid = summarize(list(groups.values()), None,
-                                                 check_partial=False)
+    # Keep every case equally weighted. Averaging all raw groups here would
+    # give cases with more reps/passes a larger influence on the global view.
+    valid_cases = [summary for summary in case_summaries.values()
+                   if summary[4]]
+    names = {name for means_, *_ in valid_cases for name in means_}
+    means = {}
+    for name in names:
+        values = [means_[name] for means_, *_ in valid_cases if name in means_]
+        means[name] = sum(values) / len(values)
+    total = (sum(summary[1] for summary in valid_cases) / len(valid_cases)
+             if valid_cases else 0.0)
+    makespans = [summary[2] for summary in valid_cases
+                 if summary[2] is not None]
+    mk = sum(makespans) / len(makespans) if makespans else None
+    e2e_val = None
+    valid = bool(valid_cases)
     if valid:
         print_summary("== global (unweighted across cases)",
                       means, total, mk, e2e_val, top_n)
