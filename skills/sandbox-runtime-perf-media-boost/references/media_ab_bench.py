@@ -92,8 +92,12 @@ def _run_encode_once(
 
 
 def write_timings_csv(rows: List[Dict[str, Any]], csv_path: Path) -> None:
+    """Write triage.py-compatible timings.csv (case,rep,pass,command,status,elapsed,verified,...)."""
     csv_path.parent.mkdir(parents=True, exist_ok=True)
-    fields = ["arm", "case", "run", "command_total_s", "fps", "psnr_db", "ssim"]
+    fields = [
+        "case", "rep", "pass", "command", "status", "elapsed", "verified",
+        "arm", "fps", "psnr_db", "ssim",
+    ]
     with csv_path.open("w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=fields)
         w.writeheader()
@@ -142,16 +146,20 @@ def main() -> None:
         ext = "h264" if args.codec == "libx264" else "hevc"
 
         # Same-batch interleaved A/B execution (base, boost, base, boost...)
-        for run_idx in range(1, args.runs + 1):
+        for run_idx in range(args.runs):
             for arm, ff, ld in [("base", args.base_ffmpeg, args.base_ld), ("boost", args.boost_ffmpeg, args.boost_ld)]:
                 out_f = tdir / f"{arm}_{run_idx}.{ext}"
                 res = _run_encode_once(ff, ld, ref_y4m, out_f, args.codec, args.threads, bitrate, args.fps)
                 fps_ach = round(total_frames / res["wall_s"], 1)
                 rows.append({
+                    "case": f"{case_name}_{arm}",
+                    "rep": run_idx,
+                    "pass": 0,
+                    "command": f"{Path(ff).name} -c:v {args.codec} -threads {args.threads}",
+                    "status": "ok",
+                    "elapsed": res["wall_s"],
+                    "verified": "true",
                     "arm": arm,
-                    "case": case_name,
-                    "run": run_idx,
-                    "command_total_s": res["wall_s"],
                     "fps": fps_ach,
                     "psnr_db": res["psnr_db"],
                     "ssim": res["ssim"],
@@ -164,8 +172,6 @@ def main() -> None:
                     boost_psnrs.append(res["psnr_db"])
                     boost_ssims.append(res["ssim"])
 
-        csv_p = out_dir / "timings.csv"
-        write_timings_csv(rows, csv_p)
         avg_base = sum(base_walls) / len(base_walls)
         avg_boost = sum(boost_walls) / len(boost_walls)
         gate = check_quality_gate(
@@ -173,8 +179,23 @@ def main() -> None:
             sum(boost_psnrs) / len(boost_psnrs),
             sum(boost_ssims) / len(boost_ssims),
         )
+        # Fail closed: if quality gate fails, mark boost rows unverified/failed before exporting CSV
+        if not gate["passed"]:
+            for r in rows:
+                if r["arm"] == "boost":
+                    r["status"] = "failed"
+                    r["verified"] = "false"
+
+        csv_p = out_dir / "timings.csv"
+        write_timings_csv(rows, csv_p)
+        overall_status = "passed" if gate["passed"] else "failed"
         summary = {
             "protocol_version": PROTOCOL_VERSION,
+            "status": overall_status,
+            "cases": {
+                f"{case_name}_base": {"status": "passed"},
+                f"{case_name}_boost": {"status": overall_status},
+            },
             "case": case_name,
             "base_avg_s": round(avg_base, 4),
             "boost_avg_s": round(avg_boost, 4),

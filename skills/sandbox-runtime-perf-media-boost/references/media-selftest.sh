@@ -65,13 +65,42 @@ g_fail = check_quality_gate(46.26, 44.50, 0.9913)
 assert g_pass["passed"] is True and g_fail["passed"] is False, (g_pass, g_fail)
 
 with tempfile.TemporaryDirectory(prefix="media_selftest_") as td:
-    csv_p = Path(td) / "timings.csv"
+    tdir = Path(td)
+    csv_p = tdir / "timings.csv"
+    sum_p = tdir / "summary.json"
     write_timings_csv([
-        {"arm": "base", "case": "libx265_1280x720@15", "run": 1, "command_total_s": 6.32, "fps": 35.6, "psnr_db": 46.26, "ssim": 0.9914},
-        {"arm": "boost", "case": "libx265_1280x720@15", "run": 1, "command_total_s": 2.28, "fps": 98.6, "psnr_db": 46.26, "ssim": 0.9913},
+        {"case": "libx265_720p15_base", "rep": 0, "pass": 0, "command": "ffmpeg -c:v libx265 -threads 4", "status": "ok", "elapsed": 6.32, "verified": "true", "arm": "base", "fps": 35.6, "psnr_db": 46.26, "ssim": 0.9914},
+        {"case": "libx265_720p15_boost", "rep": 0, "pass": 0, "command": "ffmpeg -c:v libx265 -threads 4", "status": "ok", "elapsed": 2.28, "verified": "true", "arm": "boost", "fps": 98.6, "psnr_db": 46.26, "ssim": 0.9913},
     ], csv_p)
     rows = list(csv.DictReader(csv_p.open(encoding="utf-8")))
-    assert len(rows) == 2 and rows[1]["arm"] == "boost" and float(rows[1]["fps"]) == 98.6, rows
+    assert len(rows) == 2 and rows[1]["arm"] == "boost" and float(rows[1]["elapsed"]) == 2.28, rows
+
+    # 6. Live end-to-end integration test against tenant-image/references/triage.py!
+    import json, subprocess
+    triage_py = ref_dir.parents[1] / "sandbox-runtime-perf-tenant-image" / "references" / "triage.py"
+    if triage_py.exists():
+        sum_p.write_text(json.dumps({
+            "status": "passed",
+            "cases": {"libx265_720p15_base": {"status": "passed"}, "libx265_720p15_boost": {"status": "passed"}},
+        }), encoding="utf-8")
+        res = subprocess.run(
+            [sys.executable, str(triage_py), "--timings", str(csv_p), "--summary", str(sum_p), "--global"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        assert res.returncode == 0, f"triage.py failed: {res.stdout} {res.stderr}"
+        assert "global (unweighted across cases)" in res.stdout, res.stdout
+        assert "WARN:" not in res.stderr and "WARN:" not in res.stdout, (res.stdout, res.stderr)
+
+        # Fail-closed check: quality-gate-failed rows must be rejected by triage.py
+        bad_csv = tdir / "timings_bad.csv"
+        write_timings_csv([
+            {"case": "libx265_720p15_boost", "rep": 0, "pass": 0, "command": "ffmpeg -c:v libx265 -threads 4", "status": "failed", "elapsed": 2.28, "verified": "false", "arm": "boost", "fps": 98.6, "psnr_db": 44.10, "ssim": 0.9913},
+        ], bad_csv)
+        res_bad = subprocess.run(
+            [sys.executable, str(triage_py), "--timings", str(bad_csv), "--case-status", "passed"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        assert res_bad.returncode != 0, f"triage.py should reject failed-only CSV: {res_bad.stdout}"
 
 print("media selftest ok")
 PY

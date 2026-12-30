@@ -25,7 +25,7 @@
 Every A/B benchmark run via `references/media_ab_bench.py` MUST verify:
 1. **Matched target bitrate:** `1500 kbps` (`1280×720`), `3500 kbps` (`1920×1080`).
 2. **PSNR/SSIM parity gate:** `|PSNR_boost - PSNR_base| ≤ 0.20 dB` and `SSIM_boost ≥ 0.985` on sharp UI text frames.
-3. **`triage.py`-compatible `timings.csv`:** Emits `arm,case,run,command_total_s,fps,psnr_db,ssim` so results integrate cleanly with `../sandbox-runtime-perf-tenant-image/references/triage.py`.
+3. **`triage.py`-compatible `timings.csv` & `summary.json`:** Emits `case,rep,pass,command,status,elapsed,verified,arm,fps,psnr_db,ssim` plus `summary.json` (`{"status": ..., "cases": {...}}`) so results pass directly into `../sandbox-runtime-perf-tenant-image/references/triage.py --timings timings.csv --summary summary.json --global` (and fail closed if PSNR/SSIM parity fails).
 
 ## 4. Measured Bare-Metal Reference Data (HCE 2.0 `5.10.0-182`, `2026-12-30`)
 
