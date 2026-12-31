@@ -97,7 +97,50 @@ if python3 triage.py --timings "$tmp/bad.csv" --case-status passed \
   fail=1
 fi
 
-# 8) CLI 的 E2E 和 summary 输入必须是有限非负数/对象
+# 8) 非有限/负数 elapsed：默认应拒绝，--skip-bad-rows 应计数并最终失败
+cat > "$tmp/nonfinite.csv" <<'EOF'
+case,rep,pass,command,status,elapsed
+A,0,0,"nan",ok,nan
+A,0,0,"negative",ok,-1
+EOF
+if python3 triage.py --timings "$tmp/nonfinite.csv" --case-status passed     >/dev/null 2>"$tmp/nonfinite.err"; then
+  echo "FAIL: non-finite/negative elapsed should exit nonzero" >&2
+  fail=1
+fi
+if ! grep -q 'invalid elapsed' "$tmp/nonfinite.err"; then
+  echo "FAIL: invalid elapsed warning" >&2
+  fail=1
+fi
+
+# 9) verified 只接受明确的布尔值；未知值应排除并给出警告
+cat > "$tmp/verified.csv" <<'EOF'
+case,rep,pass,command,status,verified,elapsed
+A,0,0,"unknown",ok,maybe,1
+EOF
+if python3 triage.py --timings "$tmp/verified.csv" --case-status passed     >/dev/null 2>"$tmp/verified.err"; then
+  echo "FAIL: unknown verified should exit nonzero" >&2
+  fail=1
+fi
+if ! grep -q "unknown verified='maybe'" "$tmp/verified.err"; then
+  echo "FAIL: unknown verified warning" >&2
+  fail=1
+fi
+
+# 10) start/end 必须成对且 end 不得早于 start
+cat > "$tmp/reversed.csv" <<'EOF'
+case,rep,pass,command,status,start,end,elapsed
+A,0,0,"x",ok,10,1,1
+EOF
+if python3 triage.py --timings "$tmp/reversed.csv" --case-status passed     >/dev/null 2>"$tmp/reversed.err"; then
+  echo "FAIL: reversed start/end should exit nonzero" >&2
+  fail=1
+fi
+if ! grep -q 'end before start' "$tmp/reversed.err"; then
+  echo "FAIL: reversed start/end error" >&2
+  fail=1
+fi
+
+# 11) CLI 的 E2E 和 summary 输入必须是有限非负数/对象
 cat > "$tmp/cli.csv" <<'EOF'
 case,rep,pass,command,status,elapsed
 A,0,0,"x",ok,1

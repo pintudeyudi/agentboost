@@ -34,13 +34,27 @@ FAIL = {"fail", "failed", "failure", "error", "timeout", "killed",
         "partial", "incomplete", "invalid", "oom", "segfault"}
 SKIP = {"skipped", "not_run"}
 OK = {"ok", "passed", "pass", "success", "true", "completed"}
+VERIFIED_TRUE = {"true", "1", "yes"}
+VERIFIED_FALSE = {"false", "0", "no"}
+
+
+def finite_float(value, field):
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"invalid {field}: {value!r}") from e
+    if not math.isfinite(number):
+        raise ValueError(f"invalid {field}: {value!r}")
+    return number
 
 
 def seconds(row):
     for key in TIME_FIELDS:
         val = row.get(key)
         if val not in (None, ""):
-            val = float(val)
+            val = finite_float(val, key)
+            if val < 0:
+                raise ValueError(f"invalid {key}: {val!r}")
             return val / 1000.0 if key.endswith("_ms") else val
     raise ValueError("no time field: " + ",".join(TIME_FIELDS))
 
@@ -48,11 +62,17 @@ def seconds(row):
 def start_end_seconds(row, name, unit="s"):
     ms = row.get(name + "_ms")
     if ms not in (None, ""):
-        return float(ms) / 1000.0
+        value = finite_float(ms, name + "_ms")
+        if value < 0:
+            raise ValueError(f"invalid {name}_ms: {value!r}")
+        return value / 1000.0
     val = row.get(name)
     if val in (None, ""):
         return None
-    return float(val) / (1000.0 if unit == "ms" else 1.0)
+    value = finite_float(val, name)
+    if value < 0:
+        raise ValueError(f"invalid {name}: {value!r}")
+    return value / (1000.0 if unit == "ms" else 1.0)
 
 
 def pop_arg(args, name):
@@ -203,10 +223,22 @@ def status_ok(r):
     return True
 
 
+def verified_ok(r):
+    value = str(r.get("verified", "")).strip().lower()
+    if value in ("", *VERIFIED_TRUE):
+        return True
+    if value in VERIFIED_FALSE:
+        return False
+    if "verified" not in warned:
+        print(f"WARN: unknown verified={value!r}; excluded", file=sys.stderr)
+        warned.add("verified")
+    return False
+
+
 with open(timings_path, newline="", encoding="utf-8") as f:
     rows = list(csv.DictReader(f))
 ok = [r for r in rows if status_ok(r)
-      and str(r.get("verified", "")).strip().lower() not in ("false", "0", "no")
+      and verified_ok(r)
       and (case_filter is None or r.get("case", "all") == case_filter)]
 if not ok:
     raise SystemExit("no ok rows")
@@ -299,21 +331,23 @@ def summarize(group_list, e2e_val, check_partial=True):
                 rs[0].get("pass", "0")) if rs else ("all", "0", "0"))
         for r in rs:
             try:
-                sums[group_key(r)] += seconds(r)
-                valid += 1
+                elapsed = seconds(r)
+                s = start_end_seconds(r, "start", start_end_unit)
+                e = start_end_seconds(r, "end", start_end_unit)
+                if (s is None) != (e is None):
+                    raise ValueError("start/end must be provided together")
+                if s is not None and e < s:
+                    raise ValueError(f"end before start: {e!r} < {s!r}")
             except (TypeError, ValueError):
                 if not skip_bad:
                     raise
                 bad_rows[0] += 1
                 continue
-            try:
-                s = start_end_seconds(r, "start", start_end_unit)
-                e = start_end_seconds(r, "end", start_end_unit)
-                if s is not None and e is not None:
-                    starts.append(s)
-                    ends.append(e)
-            except (TypeError, ValueError):
-                pass
+            sums[group_key(r)] += elapsed
+            valid += 1
+            if s is not None:
+                starts.append(s)
+                ends.append(e)
         for name, s in sums.items():
             cmd_totals[name].append(s)
             cmd_reps[name].add(rep)
