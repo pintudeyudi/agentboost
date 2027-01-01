@@ -5,6 +5,7 @@ import json
 import os
 import platform
 import py_compile
+import re
 import sys
 from pathlib import Path
 
@@ -49,6 +50,48 @@ def inventory(package, precompile=False):
                 package=package, version=lib.__version__, sources_sha256=signature.hexdigest(),
                 modules=len(modules), missing_before=len(missing), compiled=len(missing) if precompile else 0,
                 mode="pyc" if precompile else "base", parallel_tools=[])
+
+
+def _valid_inventory(record):
+    if not isinstance(record, dict) or type(record.get("schema")) is not int or record["schema"] != 1:
+        return False
+    for name in ("arch", "executable", "python", "package", "version"):
+        if not isinstance(record.get(name), str) or not record[name].strip():
+            return False
+    for name in ("image_digest", "parent_digest", "sources_sha256"):
+        value = record.get(name)
+        if not isinstance(value, str) or not re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", value):
+            return False
+    return (all(type(record.get(k)) is int for k in ("compiled", "missing_before", "modules"))
+            and record["modules"] > 0
+            and 0 <= record["compiled"] <= record["missing_before"] <= record["modules"])
+
+
+def select_image(baseline, candidates, *, packages):
+    """Return an existing verified bytecode sibling in caller preference order.
+
+    Use trusted inventory records and explicit package names. No package import,
+    image inspection, build or deployment is performed by this selector.
+    """
+    if (not _valid_inventory(baseline) or baseline.get("mode") != "base"
+            or baseline["compiled"] != 0):
+        return baseline, "invalid_baseline"
+    if (not isinstance(packages, (list, tuple)) or baseline["package"] not in packages
+            or not all(isinstance(p, str) and p.strip() for p in packages)):
+        return baseline, "package_not_requested"
+    if not baseline["missing_before"]:
+        return baseline, "cache_current"
+    same = ("parent_digest", "arch", "executable", "python", "package", "version",
+            "sources_sha256", "modules", "missing_before", "parallel_tools")
+    for candidate in candidates or ():
+        if (not _valid_inventory(candidate) or candidate.get("mode") != "pyc"
+                or candidate.get("ready") is not True or candidate.get("verified") is not True
+                or candidate["compiled"] != baseline["missing_before"]
+                or candidate["image_digest"].split(":")[-1] == baseline["image_digest"].split(":")[-1]):
+            continue
+        if all(candidate.get(key) == baseline.get(key) for key in same):
+            return candidate, "verified_pyc"
+    return baseline, "no_compatible_image"
 
 
 if __name__ == "__main__":

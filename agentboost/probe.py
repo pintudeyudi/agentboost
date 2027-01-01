@@ -27,6 +27,32 @@ def _controller(entries, root, kind):
     return base, base / suffix.lstrip("/"), v2
 
 
+def _v2_ceiling(base, path, filename, kind):
+    """Read this limit, or prove that a direct child inherits the parent.
+
+    A supervisor can create a private leaf solely to track process lifetime.
+    Its unreadable contents alone say nothing about limits. Linux only exposes
+    per-child controls for controllers enabled in the parent's subtree.
+    """
+    try:
+        return (path / filename).read_text().strip()
+    except FileNotFoundError:
+        if path == base:
+            (base / "cgroup.controllers").read_text()
+            return None
+    except PermissionError:
+        if path == base:
+            raise
+    if (path.parent != base or path.is_symlink() or not path.is_dir()
+            or path.stat().st_dev != base.stat().st_dev):
+        raise OSError("unverified cgroup leaf")
+    (base / "cgroup.controllers").read_text()
+    children = (base / "cgroup.subtree_control").read_text().split()
+    if any(name.lstrip("+-") == kind for name in children):
+        raise OSError("delegated limit unavailable")
+    return None
+
+
 def cpu_quota(entries, root):
     group = _controller(entries, root, "cpu")
     if group is None:
@@ -35,13 +61,13 @@ def cpu_quota(entries, root):
     limit = -1
     while True:
         if v2:
-            f = path / "cpu.max"
-            if path == base and not f.exists():
-                # A real v2 root has no cpu.max; never infer this for a child.
-                if not (base / "cgroup.controllers").is_file():
-                    return 0
-                break
-            quota, period = f.read_text().split()
+            value = _v2_ceiling(base, path, "cpu.max", "cpu")
+            if value is None:
+                if path == base:
+                    break
+                path = path.parent
+                continue
+            quota, period = value.split()
         else:
             quota = (path / "cpu.cfs_quota_us").read_text().strip()
             period = (path / "cpu.cfs_period_us").read_text().strip()
@@ -74,10 +100,13 @@ def memory_available(entries, root, meminfo):
     limit, usage = (("memory.max", "memory.current") if v2 else
                     ("memory.limit_in_bytes", "memory.usage_in_bytes"))
     while True:
-        if (v2 and path == base and not (path / limit).exists()
-                and (path / "cgroup.controllers").is_file()):
-            break
-        ceiling = (path / limit).read_text().strip()
+        ceiling = (_v2_ceiling(base, path, limit, "memory") if v2
+                   else (path / limit).read_text().strip())
+        if ceiling is None:
+            if path == base:
+                break
+            path = path.parent
+            continue
         if not (v2 and ceiling == "max"):
             current = int((path / usage).read_text())
             if current < 0:
@@ -89,7 +118,24 @@ def memory_available(entries, root, meminfo):
     return max(0, available)
 
 
-def sample(pid, ticks):
+def _private_limits(entries, root, fds):
+    """Read only this worker's three cgroup v2 files passed by the supervisor."""
+    import fcntl
+    group = _controller(entries, root, "cpu")
+    if (not group or not group[2] or group[1].parent != root
+            or _controller(entries, root, "memory") != group or len(fds) != 3):
+        raise ValueError("unexpected resource group")
+    values = []
+    for fd, name in zip(fds, ("cpu.max", "memory.max", "memory.current")):
+        if (fd < 3 or os.get_inheritable(fd)
+                or fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY
+                or os.readlink(f"/proc/self/fd/{fd}") != str(group[1] / name)):
+            raise ValueError("unexpected resource handle")
+        values.append(os.pread(fd, 128, 0).decode("ascii").strip())
+    return values
+
+
+def sample(pid, ticks, *, limit_fds=()):
     proc = Path("/proc") / str(pid)
 
     def identity():
@@ -100,12 +146,31 @@ def sample(pid, ticks):
     affinity = len(os.sched_getaffinity(pid))
     root = Path("/sys/fs/cgroup")
     entries = (proc / "cgroup").read_text()
+    parent = entries
+    if limit_fds:
+        if pid != os.getpid():
+            raise ValueError("resource handles belong to the current worker")
+        cpu, memory, used = _private_limits(entries, root, limit_fds)
+        # The group above is a direct child of the visible root. Read the
+        # root separately and intersect its constraints with live child data.
+        parent = "0::/"
     try:
-        quota = cpu_quota(entries, root)
+        quota = cpu_quota(parent, root)
+        if limit_fds:
+            count, period = cpu.split()
+            if count != "max":
+                if int(count) <= 0 or int(period) <= 0:
+                    raise ValueError("invalid quota")
+                child = 1000 * int(count) // int(period)
+                quota = child if quota == -1 else min(quota, child)
     except (OSError, ValueError):
         quota = 0
     try:
-        available = memory_available(entries, root, Path("/proc/meminfo").read_text())
+        available = memory_available(parent, root, Path("/proc/meminfo").read_text())
+        if limit_fds and memory != "max":
+            if int(used) < 0:
+                raise ValueError("invalid current memory")
+            available = max(0, min(available, int(memory) - int(used)))
     except (OSError, ValueError):
         available = 0
     if identity() != str(ticks) or (proc / "cgroup").read_text() != entries:

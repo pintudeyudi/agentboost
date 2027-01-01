@@ -2,7 +2,7 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import agentboost
 from agentboost.probe import cpu_quota, memory_available, sample
@@ -161,6 +161,72 @@ class ProbeTests(unittest.TestCase):
         entries = "0::/\n1:cpu,cpuacct:/f\n2:memory:/"
         self.assertEqual(cpu_quota(entries, self.root), 2000)
         self.assertEqual(memory_available(entries, self.root, self.info), 4096)
+
+    def test_private_leaf_inherits_only_undelegated_controllers(self):
+        control = self.root / "cgroup.subtree_control"
+        (self.root / "cpu.max").write_text("200000 100000")
+        (self.root / "memory.max").write_text("10400")
+        (self.root / "memory.current").write_text("400")
+        control.write_text("io")
+        self.assertEqual(cpu_quota("0::/p", self.root), 2000)
+        self.assertEqual(memory_available("0::/p", self.root, self.info), 10000)
+        control.write_text("cpu io")
+        with self.assertRaises(OSError):
+            cpu_quota("0::/p", self.root)
+        self.assertEqual(memory_available("0::/p", self.root, self.info), 10000)
+        control.write_text("memory")
+        with self.assertRaises(OSError):
+            memory_available("0::/p", self.root, self.info)
+        self.assertEqual(cpu_quota("0::/p", self.root), 2000)
+
+    def test_unverified_hierarchy_does_not_supply_capacity(self):
+        with self.assertRaises(OSError):
+            cpu_quota("0::/p", self.root)
+        (self.root / "cgroup.subtree_control").write_text("")
+        for entry in ("0::/p/leaf", "0::/absent"):
+            with self.assertRaises(OSError):
+                cpu_quota(entry, self.root)
+        self.assertEqual(cpu_quota("0::/p", self.root), -1)
+        self.assertEqual(memory_available("0::/p", self.root, self.info), 102400)
+
+    def test_private_group_live_counters(self):
+        from agentboost.probe import _private_limits
+        names = ("cpu.max", "memory.max", "memory.current")
+        fds = []
+        for name, value in zip(names, ("250000 100000", "50000", "7000")):
+            f = self.root / "p" / name
+            f.write_text(value)
+            fd = os.open(f, os.O_RDONLY)
+            self.addCleanup(os.close, fd)
+            fds.append(fd)
+        self.assertEqual(_private_limits("0::/p", self.root, fds)[2], "7000")
+        (self.root / "p/memory.current").write_text("12000")
+        self.assertEqual(_private_limits("0::/p", self.root, fds)[2], "12000")
+        with self.assertRaises(ValueError):
+            _private_limits("0::/p", self.root, fds[::-1])
+        with self.assertRaises(ValueError):
+            _private_limits("0::/other", self.root, fds)
+        os.set_inheritable(fds[0], True)
+        with self.assertRaises(ValueError):
+            _private_limits("0::/p", self.root, fds)
+
+    def test_private_limits_intersect_visible_parent(self):
+        pid = os.getpid()
+        ticks = Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19]
+        with patch("agentboost.probe._private_limits") as read, \
+                patch("agentboost.probe.cpu_quota", return_value=3200), \
+                patch("agentboost.probe.memory_available", return_value=4096):
+            def measured():
+                row = sample(pid, ticks, limit_fds=(3, 4, 5))
+                return row["quota_millis"], row["memory_available_bytes"]
+            read.return_value = ("200000 100000", "3072", "1024")
+            self.assertEqual(measured(), (2000, 2048))
+            read.return_value = ("max 100000", "max", "8192")
+            self.assertEqual(measured(), (3200, 4096))
+            read.return_value = ("400000 100000", "6000", "7999")
+            self.assertEqual(measured(), (3200, 0))
+            read.return_value = ("bad 0", "bad", "0")
+            self.assertEqual(measured(), (0, 0))
 
     def test_wrong_identity(self):
         with self.assertRaises(RuntimeError):

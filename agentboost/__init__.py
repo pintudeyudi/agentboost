@@ -6,7 +6,15 @@ _ROOT = Path(__file__).resolve().parent.parent
 _IMAGE = "skills/sandbox-runtime-perf-tenant-image/"
 _REF = _IMAGE + "references/"
 _MODULES = {
-    "parallel": ("agentboost/parallel.py", "agentboost/probe.py"),
+    "path_wrapper": ("agentboost/path_wrapper.py", "agentboost/bash.py", "agentboost/parallel.py",
+                     "agentboost/batches.py", "agentboost/probe.py", "agentboost/tool_policy.py"),
+    "verified_setup": ("agentboost/verified_setup.py", "agentboost/parallel.py"),
+    "step_flow": ("agentboost/step_flow.py",),
+    "first_run": ("agentboost/first_run.py",),
+    "parallel": ("agentboost/parallel.py", "agentboost/probe.py", "agentboost/tool_policy.py",
+                 "agentboost/py_map.py", "agentboost/plan.py", "agentboost/batches.py"),
+    "adaptive": ("agentboost/batches.py", "agentboost/parallel.py", "agentboost/probe.py",
+                 "agentboost/read_groups.py", "agentboost/plan.py"),
     "skill": ("skills/kunpeng-sandbox-optimization/SKILL.md",),
     "guidance": ("AGENTS.md",),
     "image": ("agentboost/image.py", _IMAGE + "SKILL.md", _REF + "kunpeng-tuning.md", _REF + "demos.md",
@@ -37,12 +45,74 @@ class Suite:
         from .parallel import dispatch
         return dispatch(argv, run, enabled="parallel" in self.modules, **kwargs)
 
-    def prompt(self):
+    def wrap_environment(self, env, *, tools, verified_scope, capacity=None):
+        """Opt in only for a trusted job, never for an exact replay."""
+        from .path_wrapper import environment
+        return environment(env, tools=tools, verified_scope=verified_scope, capacity=capacity,
+                           enabled="path_wrapper" in self.modules)
+
+    def dispatch_process(self, argv, run, *, tools, guest):
+        """The caller supplies a trusted tool inventory, never a case match."""
+        from .tool_policy import dispatch_process
+        return dispatch_process(argv, run, tools=tools, guest=guest,
+                                enabled="parallel" in self.modules)
+
+    def run_batches(self, items, run_one, **kwargs):
+        """Only for a caller-declared set of independent operations."""
+        from .batches import run_batches
+        return run_batches(items, run_one, enabled="adaptive" in self.modules, **kwargs)
+
+    def independent_groups(self, commands):
+        """Trusted immutable snapshot only. Unknown or conditional steps are barriers."""
+        if "adaptive" not in self.modules:
+            return []
+        from .read_groups import independent_groups
+        return independent_groups(commands)
+
+    def execute_plan(self, commands, invoke, **kwargs):
+        """Optimize a separate experimental execution. Exact replay never calls this."""
+        from .plan import execute
+        return execute(self, commands, invoke, **kwargs)
+
+    def select_image(self, baseline, candidates, *, packages):
+        """Use only a caller-approved prebuilt image, never build on the hot path."""
+        if "image" not in self.modules:
+            return baseline, "disabled"
+        from .image import select_image
+        return select_image(baseline, candidates, packages=packages)
+
+    def inspect_inputs(self, files, **kwargs):
+        if "first_run" not in self.modules:
+            return None
+        from .first_run import inspect_inputs
+        return inspect_inputs(files, **kwargs)
+
+    def approved_steps(self, **kwargs):
+        """Optional public execution plan. Independent of the model prompt."""
+        if "step_flow" not in self.modules:
+            return None
+        from .step_flow import compile_steps
+        return compile_steps(**kwargs)
+
+    def setup_hint(self, *, tools, scope, argv, public_task):
+        """Return guidance only for explicitly enabled, task-bound receipts."""
+        if "verified_setup" not in self.modules:
+            return ""
+        from .verified_setup import hint
+        return hint(tools=tools, scope=scope, argv=argv, public_task=public_task)
+
+    def prompt(self, *, inputs=None, managed=False):
         """Return requested guidance. No provider calls and no implicit injection."""
+        compact = managed and {"parallel", "skill"} <= self.modules
         parts = []
+        if not compact and "first_run" in self.modules and inputs is not None:
+            parts.extend(self.inspect_inputs(**inputs)["hints"])
         if "skill" in self.modules:
             source = _asset(_MODULES["skill"][0]).read_text(encoding="utf-8")
-            parts.append(source.split("---\n", 2)[-1].strip())
+            body = source.split("---\n", 2)[-1].strip()
+            # The executor handles sizing, code generation and probes locally.
+            # Keep explicitly requested repository guidance separate.
+            parts.append(body.split("## ", 1)[0].strip() if compact else body)
         if "guidance" in self.modules:
             source = _asset("AGENTS.md").read_text(encoding="utf-8")
             # Keep scope and file-selection rules together. The runtime skill
