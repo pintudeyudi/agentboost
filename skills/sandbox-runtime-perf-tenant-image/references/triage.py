@@ -25,7 +25,7 @@ back to the top-level status.
 `signature()` is heuristic: `bash -c`, heredoc and complex pipes may merge or
 split commands; use `--group-by tool` if the grouping looks wrong.
 """
-import collections, csv, json, os, re, shlex, sys
+import collections, csv, json, math, os, re, shlex, sys
 
 TIME_FIELDS = ("elapsed", "elapsed_s", "elapsed_ms",
                "duration", "duration_ms", "tool_ms")
@@ -34,13 +34,27 @@ FAIL = {"fail", "failed", "failure", "error", "timeout", "killed",
         "partial", "incomplete", "invalid", "oom", "segfault"}
 SKIP = {"skipped", "not_run"}
 OK = {"ok", "passed", "pass", "success", "true", "completed"}
+VERIFIED_TRUE = {"true", "1", "yes"}
+VERIFIED_FALSE = {"false", "0", "no"}
+
+
+def finite_float(value, field):
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"invalid {field}: {value!r}") from e
+    if not math.isfinite(number):
+        raise ValueError(f"invalid {field}: {value!r}")
+    return number
 
 
 def seconds(row):
     for key in TIME_FIELDS:
         val = row.get(key)
         if val not in (None, ""):
-            val = float(val)
+            val = finite_float(val, key)
+            if val < 0:
+                raise ValueError(f"invalid {key}: {val!r}")
             return val / 1000.0 if key.endswith("_ms") else val
     raise ValueError("no time field: " + ",".join(TIME_FIELDS))
 
@@ -48,11 +62,17 @@ def seconds(row):
 def start_end_seconds(row, name, unit="s"):
     ms = row.get(name + "_ms")
     if ms not in (None, ""):
-        return float(ms) / 1000.0
+        value = finite_float(ms, name + "_ms")
+        if value < 0:
+            raise ValueError(f"invalid {name}_ms: {value!r}")
+        return value / 1000.0
     val = row.get(name)
     if val in (None, ""):
         return None
-    return float(val) / (1000.0 if unit == "ms" else 1.0)
+    value = finite_float(val, name)
+    if value < 0:
+        raise ValueError(f"invalid {name}: {value!r}")
+    return value / (1000.0 if unit == "ms" else 1.0)
 
 
 def pop_arg(args, name):
@@ -90,6 +110,17 @@ if group_by not in ("command", "tool", "both"):
 if not os.path.isfile(timings_path):
     raise SystemExit(f"timings file not found: {timings_path}")
 
+
+def nonnegative_float(value, field):
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as e:
+        raise SystemExit(f"{field} must be a finite non-negative number, got {value!r}") from e
+    if not math.isfinite(number) or number < 0:
+        raise SystemExit(f"{field} must be a finite non-negative number, got {value!r}")
+    return number
+
+
 case_status_map = {}
 if summary_path:
     try:
@@ -99,6 +130,8 @@ if summary_path:
         raise SystemExit(f"--summary: {e}")
     except json.JSONDecodeError as e:
         raise SystemExit(f"--summary: invalid JSON: {e}")
+    if not isinstance(summary, dict):
+        raise SystemExit("--summary: top-level JSON must be an object")
     case_status = summary.get("status", case_status)
     cases = summary.get("cases") or {}
     if isinstance(cases, dict):
@@ -116,11 +149,10 @@ for c, v in case_status_map.items():
 
 e2e = None
 e2e_map = {}
-if args and not args[0].startswith("-"):
-    try:
-        e2e = float(args[0])
-    except ValueError:
-        raise SystemExit(f"E2E_S must be a number, got {args[0]!r}")
+negative_number = bool(args and re.fullmatch(
+    r"-\d+(?:\.\d*)?(?:[eE][+-]?\d+)?", args[0]))
+if args and (not args[0].startswith("-") or negative_number):
+    e2e = nonnegative_float(args[0], "E2E_S")
     del args[0]
 while "--e2e" in args:
     i = args.index("--e2e")
@@ -131,10 +163,7 @@ while "--e2e" in args:
     if "=" not in item:
         raise SystemExit(f"--e2e must be CASE=SECONDS, got {item!r}")
     c, s = item.rsplit("=", 1)          # case 名可以含 =
-    try:
-        e2e_map[c] = float(s)
-    except ValueError:
-        raise SystemExit(f"--e2e seconds must be a number, got {s!r}")
+    e2e_map[c] = nonnegative_float(s, "--e2e seconds")
 skip_bad = "--skip-bad-rows" in args
 if skip_bad:
     args.remove("--skip-bad-rows")
@@ -194,10 +223,22 @@ def status_ok(r):
     return True
 
 
+def verified_ok(r):
+    value = str(r.get("verified", "")).strip().lower()
+    if value in ("", *VERIFIED_TRUE):
+        return True
+    if value in VERIFIED_FALSE:
+        return False
+    if "verified" not in warned:
+        print(f"WARN: unknown verified={value!r}; excluded", file=sys.stderr)
+        warned.add("verified")
+    return False
+
+
 with open(timings_path, newline="", encoding="utf-8") as f:
     rows = list(csv.DictReader(f))
 ok = [r for r in rows if status_ok(r)
-      and str(r.get("verified", "")).strip().lower() not in ("false", "0", "no")
+      and verified_ok(r)
       and (case_filter is None or r.get("case", "all") == case_filter)]
 if not ok:
     raise SystemExit("no ok rows")
@@ -290,21 +331,23 @@ def summarize(group_list, e2e_val, check_partial=True):
                 rs[0].get("pass", "0")) if rs else ("all", "0", "0"))
         for r in rs:
             try:
-                sums[group_key(r)] += seconds(r)
-                valid += 1
+                elapsed = seconds(r)
+                s = start_end_seconds(r, "start", start_end_unit)
+                e = start_end_seconds(r, "end", start_end_unit)
+                if (s is None) != (e is None):
+                    raise ValueError("start/end must be provided together")
+                if s is not None and e < s:
+                    raise ValueError(f"end before start: {e!r} < {s!r}")
             except (TypeError, ValueError):
                 if not skip_bad:
                     raise
                 bad_rows[0] += 1
                 continue
-            try:
-                s = start_end_seconds(r, "start", start_end_unit)
-                e = start_end_seconds(r, "end", start_end_unit)
-                if s is not None and e is not None:
-                    starts.append(s)
-                    ends.append(e)
-            except (TypeError, ValueError):
-                pass
+            sums[group_key(r)] += elapsed
+            valid += 1
+            if s is not None:
+                starts.append(s)
+                ends.append(e)
         for name, s in sums.items():
             cmd_totals[name].append(s)
             cmd_reps[name].add(rep)
@@ -351,12 +394,14 @@ def print_summary(title, means, total, mk, e2e_val, top):
 
 per_case_top = min(5, top_n)
 empty_cases = 0
+case_summaries = {}
 for case in case_names:
     group_list = [rs for (c, _rep, _pass), rs in groups.items() if c == case]
     case_e2e = e2e_map.get(case)
     if case_e2e is None and len(case_names) == 1:
         case_e2e = e2e
     means, total, mk, e2e_val, valid = summarize(group_list, case_e2e)
+    case_summaries[case] = (means, total, mk, e2e_val, valid)
     if not valid:
         print(f"WARN: case {case} has no valid rows", file=sys.stderr)
         empty_cases += 1
@@ -364,8 +409,22 @@ for case in case_names:
     print_summary(f"== case {case}", means, total, mk, e2e_val, per_case_top)
 
 if show_global and len(case_names) > 1:
-    means, total, mk, e2e_val, valid = summarize(list(groups.values()), None,
-                                                 check_partial=False)
+    # Keep every case equally weighted. Averaging all raw groups here would
+    # give cases with more reps/passes a larger influence on the global view.
+    valid_cases = [summary for summary in case_summaries.values()
+                   if summary[4]]
+    names = {name for means_, *_ in valid_cases for name in means_}
+    means = {}
+    for name in names:
+        values = [means_[name] for means_, *_ in valid_cases if name in means_]
+        means[name] = sum(values) / len(values)
+    total = (sum(summary[1] for summary in valid_cases) / len(valid_cases)
+             if valid_cases else 0.0)
+    makespans = [summary[2] for summary in valid_cases
+                 if summary[2] is not None]
+    mk = sum(makespans) / len(makespans) if makespans else None
+    e2e_val = None
+    valid = bool(valid_cases)
     if valid:
         print_summary("== global (unweighted across cases)",
                       means, total, mk, e2e_val, top_n)
